@@ -1,0 +1,54 @@
+{
+  "name": "dsh-plugin-model-health",
+  "version": "1.0.0",
+  "private": false,
+  "type": "module",
+  "description": "模型连接 · Model Health — 在 DeepSeek Harness 的模型 chip 与模型列表每一行前点一颗小圆点，表示该 provider×模型 路线的连接质量（绿/橙/红/灰）。只读，不改 profile。",
+  "license": "MIT",
+  "author": "Muxi",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Tdithub/dsh-Test-Connection.git"
+  },
+  "homepage": "https://github.com/Tdithub/dsh-Test-Connection",
+  "bugs": {
+    "url": "https://github.com/Tdithub/dsh-Test-Connection/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "model-health",
+    "llm",
+    "connection"
+  ],
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-theme"
+      ]
+    }
+  }
+}

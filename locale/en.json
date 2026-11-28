@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Model health",
+    "description": "Shows connection quality next to the current model — green healthy, orange slow, red disconnected — with a periodic one-token probe."
+  }
+}
