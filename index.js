@@ -21,38 +21,124 @@ const PROBE_MAX_TOKENS = 1
 const PROBE_TIMEOUT_MS = 12000
 const SLOW_MS = 2000
 const DEFAULT_INTERVAL_MS = 300000
-const DAILY_PROBE_LIMIT = 400
+/** Total per-day probes. Split so the composer's current model keeps its own
+ *  lane: 320/day covers one sample every 4.5 minutes for a full day, so opening
+ *  the model list can no longer punch holes in the curve. */
+const DAILY_PROBE_LIMIT = 480
+const PRIORITY_DAILY_LIMIT = 320
+const SHARED_DAILY_LIMIT = 160
 const MIN_GAP_MS = 450
 const MAX_WATCHED = 160
 const WATCH_TTL_MS = 120000
+/** Peak/off-peak: keep every sample of the last two days, bounded per route. */
+const HISTORY_TTL_MS = 48 * 60 * 60 * 1000
+const HISTORY_MAX_POINTS = 400
+const HOURLY_BUCKETS = 24
+const HOURLY_BUCKET_MS = 60 * 60 * 1000
+/** Bound the payload: routes nobody is watching any more, but still carrying
+ *  history, are kept only for the freshest ones. */
+const MAX_STATES = 80
 
 export function apply(ctx) {
-  /** key -> { provider, model, state, latencyMs, firstMs, checkedAt, error, code, usage } */
+  /** key -> { provider, model, state, latencyMs, firstMs, checkedAt, error, code, usage, history[] } */
   const routes = new Map()
   /** key -> { provider, model } everything the UI has asked about */
   const watching = new Map()
+  /** the route the composer currently has selected, if the client told us */
+  let priorityKey = null
   /** keys waiting for a probe */
   const queue = []
   const queued = new Set()
   let pumping = false
   let lastStart = 0
   let stopped = false
-  /** Daily probe cap: the hard stop behind the cheapest-possible scheme. */
+  /** Daily probe caps: the hard stop behind the cheapest-possible scheme. */
   let budgetDay = ''
-  let budgetUsed = 0
+  let budgetPriority = 0
+  let budgetShared = 0
 
-  function takeBudget() {
+  /**
+   * Two lanes. The current model samples on its own clock so the peak/off-peak
+   * curve never develops holes because a model list was opened; every other
+   * route shares the smaller lane.
+   */
+  function takeBudget(key) {
     const day = new Date().toDateString()
     if (day !== budgetDay) {
       budgetDay = day
-      budgetUsed = 0
+      budgetPriority = 0
+      budgetShared = 0
     }
-    if (budgetUsed >= DAILY_PROBE_LIMIT) return false
-    budgetUsed += 1
+    if (key && key === priorityKey) {
+      if (budgetPriority >= PRIORITY_DAILY_LIMIT) return false
+      budgetPriority += 1
+      return true
+    }
+    if (budgetShared >= SHARED_DAILY_LIMIT) return false
+    budgetShared += 1
     return true
   }
 
   const keyOf = (provider, model) => `${provider}\u0000${model}`
+
+  /**
+   * Append one sample to a route's ring and drop whatever fell out of the
+   * window. Only successful probes count: a failure tells us nothing about
+   * latency, and folding them in would make the curve lie.
+   */
+  function pushHistory(entry, result, now) {
+    const points = Array.isArray(entry.history) ? entry.history : []
+    if (result.state === 'ok' || result.state === 'slow') {
+      points.push({
+        at: now,
+        latencyMs: result.latencyMs ?? null,
+        firstMs: result.firstMs ?? null,
+        state: result.state,
+      })
+    }
+    const cutoff = now - HISTORY_TTL_MS
+    while (points.length && points[0].at < cutoff) points.shift()
+    while (points.length > HISTORY_MAX_POINTS) points.shift()
+    return points
+  }
+
+  /**
+   * Fold samples into the last 24 local hours, one bucket per hour, so the
+   * client can draw peaks without receiving every sample. Averages carry `n`
+   * so an hour built from a single probe can be told apart from a busy one.
+   */
+  function hourlySummary(points, now) {
+    const buckets = new Array(HOURLY_BUCKETS).fill(null).map(() => ({ sum: 0, n: 0, fastest: 0, slowest: 0 }))
+    const start = new Date(now)
+    start.setHours(0, 0, 0, 0)
+    const startMs = start.getTime()
+    for (const point of points) {
+      if (typeof point.at !== 'number' || point.at < startMs) continue
+      const hour = Math.floor((point.at - startMs) / HOURLY_BUCKET_MS)
+      if (hour < 0 || hour >= HOURLY_BUCKETS) continue
+      const bucket = buckets[hour]
+      const latency = typeof point.latencyMs === 'number' ? point.latencyMs : 0
+      bucket.sum += latency
+      bucket.n += 1
+      if (point.firstMs != null && (bucket.fastest === 0 || point.firstMs < bucket.fastest)) bucket.fastest = point.firstMs
+      if (latency > bucket.slowest) bucket.slowest = latency
+    }
+    return buckets.map((bucket, hour) => ({
+      hour,
+      n: bucket.n,
+      avgMs: bucket.n ? Math.round(bucket.sum / bucket.n) : null,
+      minFirstMs: bucket.fastest || null,
+      maxMs: bucket.slowest || null,
+    }))
+  }
+
+  /** The quietest and the busiest hour of today so far, by average latency. */
+  function peakOffPeak(buckets) {
+    const scored = buckets.filter((bucket) => bucket.n > 0 && bucket.avgMs != null)
+    if (scored.length < 2) return { peak: null, offPeak: null }
+    const sorted = [...scored].sort((a, b) => a.avgMs - b.avgMs)
+    return { offPeak: sorted[0], peak: sorted[sorted.length - 1] }
+  }
 
   function enqueue(provider, model, force) {
     if (!provider || !model) return
@@ -66,16 +152,25 @@ export function apply(ctx) {
     void pump()
   }
 
-  function watch(provider, model) {
-    if (!provider || !model) return
+  /** Bookkeeping only: keep a route on the host's attention without sampling
+   *  it twice. `watch` adds the probe; the test route measures synchronously
+   *  and must not also queue itself. */
+  function markWatched(provider, model, priority) {
+    if (!provider || !model) return false
     const key = keyOf(provider, model)
+    if (priority) priorityKey = key
     const existing = watching.get(key)
     if (existing) {
       existing.seenAt = Date.now()
-    } else {
-      if (watching.size >= MAX_WATCHED) return
-      watching.set(key, { provider: String(provider), model: String(model), seenAt: Date.now() })
+      return true
     }
+    if (watching.size >= MAX_WATCHED) return false
+    watching.set(key, { provider: String(provider), model: String(model), seenAt: Date.now() })
+    return true
+  }
+
+  function watch(provider, model, priority) {
+    if (!markWatched(provider, model, priority)) return
     enqueue(provider, model)
   }
 
@@ -143,7 +238,7 @@ export function apply(ctx) {
         const item = queue.shift()
         const key = keyOf(item.provider, item.model)
         queued.delete(key)
-        if (!takeBudget()) {
+        if (!takeBudget(key)) {
           queue.length = 0
           break
         }
@@ -152,12 +247,14 @@ export function apply(ctx) {
         lastStart = Date.now()
         const result = await probe(item.provider, item.model)
         const previous = routes.get(key) || {}
+        const now = Date.now()
         routes.set(key, {
           provider: item.provider,
           model: item.model,
           modelName: previous.modelName,
-          checkedAt: Date.now(),
+          checkedAt: now,
           ...result,
+          history: pushHistory(previous, result, now),
         })
       }
     } finally {
@@ -209,11 +306,31 @@ export function apply(ctx) {
     }
   }
 
-  function snapshot(sample) {
-    const states = []
+  function snapshot(sample, detail) {
+    const now = Date.now()
+    /** A route is worth reporting while it is on screen, or while it still
+     *  carries fresh history — closing the model list must not erase the curve. */
+    const rows = []
     for (const [key, entry] of routes) {
-      if (!watching.has(key)) continue
-      states.push({
+      // `tick()` only runs every five seconds, so a just-expired watch entry
+      // must not count as live here: judge the TTL inline, otherwise a route
+      // that left the screen would still be reported as watched for seconds.
+      const watchedEntry = watching.get(key)
+      const live =
+        (watchedEntry && now - watchedEntry.seenAt <= WATCH_TTL_MS) || key === priorityKey
+      const history = Array.isArray(entry.history) ? entry.history : []
+      const fresh = history.length && now - history[history.length - 1].at <= HISTORY_TTL_MS
+      if (!live && !fresh) continue
+      rows.push({ key, entry, history, live })
+    }
+    rows.sort((a, b) => (b.entry.checkedAt || 0) - (a.entry.checkedAt || 0))
+    const kept = rows.slice(0, MAX_STATES)
+
+    const states = []
+    for (const { key, entry, history, live } of kept) {
+      const wantsDetail = !!detail && key === detail
+      const hourly = wantsDetail ? hourlySummary(history, now) : null
+      const row = {
         provider: entry.provider,
         model: entry.model,
         state: entry.state,
@@ -223,15 +340,35 @@ export function apply(ctx) {
         error: entry.error ?? null,
         code: entry.code ?? null,
         usage: entry.usage ?? null,
-      })
+        watched: !!live,
+        samples: history.length,
+        windowMs: HISTORY_TTL_MS,
+      }
+      if (wantsDetail) {
+        row.hourly = hourly
+        const extremes = peakOffPeak(hourly)
+        row.peak = extremes.peak
+        row.offPeak = extremes.offPeak
+        // The raw ring stays available so the client can draw a finer curve
+        // than the hourly fold allows.
+        row.recent = history.slice(-96)
+      }
+      states.push(row)
     }
     let checked = 0
     for (const entry of states) if (entry.state === 'ok' || entry.state === 'slow' || entry.state === 'down') checked += 1
     return {
-      at: Date.now(),
+      at: now,
       intervalMs: DEFAULT_INTERVAL_MS,
-      probesToday: budgetUsed,
+      probesToday: budgetPriority + budgetShared,
+      probesPriority: budgetPriority,
+      probesShared: budgetShared,
       probeLimit: DAILY_PROBE_LIMIT,
+      priorityLimit: PRIORITY_DAILY_LIMIT,
+      sharedLimit: SHARED_DAILY_LIMIT,
+      priority: priorityKey
+        ? { provider: watching.get(priorityKey)?.provider || null, model: watching.get(priorityKey)?.model || null }
+        : null,
       probe: { text: PROBE_TEXT, maxTokens: PROBE_MAX_TOKENS, timeoutMs: PROBE_TIMEOUT_MS, slowMs: SLOW_MS },
       watched: watching.size,
       checked,
@@ -283,7 +420,11 @@ export function apply(ctx) {
       }
       const sampleParam = url.searchParams.get('sample')
       const sample = sampleParam === '1' ? '1' : sampleParam === 'all' ? 'all' : null
-      send(res, 200, snapshot(sample))
+      // `?detail=<provider>%00<model>` asks for that route's folded curve plus
+      // its raw recent ring; without it the payload stays one line per route.
+      const detailParam = url.searchParams.get('detail')
+      const detail = detailParam ? String(detailParam) : null
+      send(res, 200, snapshot(sample, detail))
     },
   }
 
@@ -306,7 +447,9 @@ export function apply(ctx) {
       let added = 0
       for (const item of list) {
         if (!item || !item.provider || !item.model) continue
-        watch(item.provider, item.model)
+        // The composer chip registers itself as `priority`: that route samples
+        // on its own lane so opening a model list cannot starve its curve.
+        watch(item.provider, item.model, !!item.priority)
         added += 1
       }
       send(res, 200, { ok: true, watching: added, total: watching.size })
@@ -334,14 +477,16 @@ export function apply(ctx) {
         send(res, 400, { error: 'provider-and-model-required' })
         return
       }
-      watch(provider, model)
+      markWatched(provider, model)
       lastStart = Date.now()
       const result = await probe(provider, model)
       const key = keyOf(provider, model)
       const previous = routes.get(key) || {}
       // A successful probe must clear the previous failure fields: spreading
       // `previous` after `result` would keep a stale `code`/`error` forever.
-      const entry = { provider, model, modelName: previous.modelName, checkedAt: Date.now(), ...result }
+      const now = Date.now()
+      const entry = { provider, model, modelName: previous.modelName, checkedAt: now, ...result }
+      entry.history = pushHistory(previous, result, now)
       routes.set(key, entry)
       send(res, 200, {
         provider,
@@ -388,7 +533,7 @@ export function apply(ctx) {
       const selection = defaults.currentSelection()
       const provider = selection && (selection.provider || (selection.route && selection.route.provider))
       const model = selection && (selection.model || (selection.route && selection.route.model))
-      if (provider && model) watch(provider, model)
+      if (provider && model) watch(provider, model, true)
     } catch {
       // no selection yet
     }
